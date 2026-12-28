@@ -16,6 +16,14 @@ const payload={schema:2,updatedAt:'2026-10-13T12:00:00Z',area:{lat:41.73,lon:13,
  assert.equal(Feed.available(payload,{lat:41.73,lon:13},'2026-10-13').length,1);
  assert.equal(Feed.available(payload,{lat:45,lon:9},'2026-10-13').length,0);
  assert.equal(Feed.available(payload,null,'2026-11-01').length,0);
+ const geo={...payload,offers:[payload.offers[0],{...payload.offers[0],id:'2',scope:'national',referenceOnly:true},{...payload.offers[0],id:'3',scope:'store',storeId:'w23'}]};
+ assert.equal(Feed.available(geo,{lat:45,lon:9,storeId:'w23'},'2026-10-13').length,1);
+ assert.equal(Feed.available(geo,{lat:41.73,lon:13},'2026-10-13').length,2);
+ assert.equal(Feed.available(geo,{lat:41.73,lon:13,storeId:'w24'},'2026-10-13').length,2);
+ assert.equal(Feed.available(geo,{lat:41.73,lon:13,storeId:'w23'},'2026-10-13').length,3);
+ assert.equal(Feed.available(geo,{lat:91,lon:13,storeId:'w23'},'2026-10-13').length,1);
+ assert.equal(Feed.available(geo,{lat:41.73,lon:13,storeId:'w23'},'2026-10-12').length,0);
+ assert.throws(()=>Feed.validate({...payload,offers:[{...payload.offers[0],qty:{unit:'g',value:100,count:0}}]}));
  let calls=0,written=null;
  const args={read:async()=>payload,write:async(k,v)=>written=v,fetcher:async()=>{calls++;return {ok:true,json:async()=>payload};}};
  let r=await Feed.refresh({...args,online:false});assert.equal(r.status,'offline');assert.equal(calls,0);

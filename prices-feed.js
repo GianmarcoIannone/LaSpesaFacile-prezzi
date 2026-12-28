@@ -16,8 +16,8 @@
           !['area','national','store'].includes(p.scope) ||
           p.scope==='store' && !/^[nwr]\d+$/.test(p.storeId || '') ||
           p.originalPrice!=null && (!Number.isFinite(p.originalPrice) || p.originalPrice<=0) ||
-          p.qty && (!Number.isFinite(p.qty.value) || p.qty.value<=0 || !['kg','g','gr','ml','cl','l','lt','pz'].includes(p.qty.unit)) ||
-          p.unitPrice && (!Number.isFinite(p.unitPrice.value) || !['kg','l','pz'].includes(p.unitPrice.per))) throw new Error('Prezzo non valido');
+          p.qty && (!Number.isFinite(p.qty.value) || p.qty.value<=0 || p.qty.count!=null && (!Number.isInteger(p.qty.count) || p.qty.count<=0) || !['kg','g','gr','ml','cl','l','lt','pz'].includes(p.qty.unit)) ||
+          p.unitPrice && (!Number.isFinite(p.unitPrice.value) || p.unitPrice.value<=0 || !['kg','l','pz'].includes(p.unitPrice.per))) throw new Error('Prezzo non valido');
     }
     if(data.catalog != null){
       if(!Array.isArray(data.catalog) || data.catalog.length>20000) throw new Error('Catalogo non valido');
@@ -25,17 +25,24 @@
     }
     return data;
   }
-  function available(data, place, today = new Date().toISOString().slice(0,10)) {
+  const italyDate=(date=new Date())=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Rome'}).format(date);
+  const validCoords=p=>p && Number.isFinite(p.lat) && Number.isFinite(p.lon) && Math.abs(p.lat)<=90 && Math.abs(p.lon)<=180;
+  function distanceKm(a,b){
+    const r=Math.PI/180,dy=(a.lat-b.lat)*r,dx=(a.lon-b.lon)*r;
+    const h=Math.sin(dy/2)**2+Math.cos(a.lat*r)*Math.cos(b.lat*r)*Math.sin(dx/2)**2;
+    return 12742*Math.asin(Math.sqrt(Math.min(1,Math.max(0,h))));
+  }
+  function available(data, place, today = italyDate()) {
     if (!data) return [];
     return data.offers.filter(p => {
-      if (p.validTo < today || p.validFrom && p.validFrom > today) return false;
+      if (p.observedAt>today || p.validTo < today || p.validFrom && p.validFrom > today) return false;
       if (p.scope === 'national') return true;
-      if (!place) return false;
-      if (p.storeId) return true;
-      const area = data.area;
-      if (!area || !Number.isFinite(area.lat) || !Number.isFinite(area.lon)) return false;
-      const dy = (place.lat-area.lat)*111, dx=(place.lon-area.lon)*111*Math.cos(area.lat*Math.PI/180);
-      return Math.hypot(dx,dy) <= (area.radiusKm || 60);
+      const area=data.area;
+      if(!validCoords(place)||!validCoords(area)||!Number.isFinite(area.radiusKm)||area.radiusKm<=0)return false;
+      if(distanceKm(place,area)>area.radiusKm)return false;
+      // A receipt for an exact branch is not a price for any branch of this chain.
+      if(p.scope==='store')return Boolean(place.storeId && p.storeId===place.storeId);
+      return p.scope==='area';
     });
   }
   async function refresh({read,write,fetcher=fetch,online=true,url=URL,timeout=6500}) {

@@ -12,8 +12,14 @@ const number = s => {const m=clean(s).match(/\d+(?:[.,]\d+)?/);return m?Number(m
 const id = s => crypto.createHash('sha256').update(s).digest('hex').slice(0,16);
 const normalize = s => clean(s).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
 export function quantity(text) {
-  const m=clean(text).match(/(\d+(?:[.,]\d+)?)\s*(kg|ml|cl|g|l|pz)\b/i);
-  return m?{value:Number(m[1].replace(',','.')),unit:m[2].toLowerCase(),count:1}:null;
+  const raw=clean(text).replace(/(\d)[.,]\s+(\d)/g,'$1.$2');
+  // Quantities in a title must be explicit, not capacity, ranges, or unit-price expressions.
+  if(/\b(?:friggitrice|forno|microonde|pentola|bollitore|lavatrice|frigorifero|pattumiera|zaino|serbatoio|bidone)\b/i.test(raw)||
+     /€\s*\/|\b(?:al\s+(?:kg|litro)|da\s+\d+\s*(?:a|[-–])\s*\d+|\d+\s*[-–/]\s*\d+\s*(?:kg|g|l|ml|cl))\b/i.test(raw))return null;
+  const matches=[...raw.matchAll(/\b(?:(\d+)\s*[x×]\s*)?(\d+(?:[.,]\d+)?)\s*(kg|ml|cl|g|l|pz)\b/gi)];
+  if(matches.length!==1)return null;
+  const [,n,v,u]=matches[0],value=Number(v.replace(',','.')),count=n?Number(n):1;
+  return value>0&&count>0?{value,unit:u.toLowerCase(),count}:null;
 }
 export function eurospinPrices(html, observedAt=day(new Date())) {
   const prices=[];
@@ -60,6 +66,15 @@ export function openPrice(record,today=day(new Date())) {
     qty:q && unit?quantity(`${q} ${unit}`):quantity(product.quantity),source:'Open Prices (ODbL)',
     url:`https://prices.openfoodfacts.org/api/v1/prices/${record.id}`,note:'Prezzo osservato, da verificare in negozio'};
 }
+export function dedupPrices(prices){
+  const unique=new Map();
+  for(const p of prices){const isFlyer=p.source==='doveconviene' && p.priceType==='offer';
+    // Equal terms across overlapping flyers appear once; distinct brands, sizes, conditions and prices do not collapse.
+    const identity=isFlyer?[p.price,p.validFrom,p.validTo,p.originalPrice || null,p.note || null]:[p.id || null];
+    const key=JSON.stringify([p.chain,p.scope,p.storeId || '',p.source,identity,normalize(p.brand),normalize(p.name),p.qty || null,p.priceType]);
+    const old=unique.get(key);if(!old || p.observedAt>old.observedAt || p.observedAt===old.observedAt && p.price<old.price) unique.set(key,p);}
+  return [...unique.values()];
+}
 async function get(url,json=false,timeout=20000){
   const response=await fetch(url,{headers:{'User-Agent':'LaSpesaFacile/2.13 public-price-collector','Accept':json?'application/json':'text/html'},signal:AbortSignal.timeout(timeout)});
   if(!response.ok){const error=new Error(`HTTP ${response.status}`);error.status=response.status;const retry=response.headers.get('retry-after');error.retryAfter=retry && /^\d+$/.test(retry)?Number(retry)*1000:retry?Math.max(0,Date.parse(retry)-Date.now()):60000;throw error;}
@@ -72,7 +87,7 @@ export async function collect({flyerFile='offers-data.json',output='prices-data.
   const previous=fs.existsSync(output)?JSON.parse(fs.readFileSync(output,'utf8')):null;
   const flyer=JSON.parse(fs.readFileSync(flyerFile,'utf8'));
   let prices=(flyer.offers || []).filter(p=>p.validTo>=today && (!p.validFrom || p.validFrom<=today))
-    .map(p=>({...p,priceType:'offer',observedAt:day(flyer.updatedAt),scope:'area',originalPrice:null,discountPct:null,qty:p.qty || quantity(p.rawName || p.name)}));
+    .map(p=>({...p,priceType:'offer',observedAt:p.observedAt || day(flyer.updatedAt),scope:'area',originalPrice:null,discountPct:null,qty:p.qty || quantity(p.rawName || p.name),priceBasis:p.priceBasis || 'unknown',quantityEvidence:p.qty?'structured':quantity(p.rawName || p.name)?'title':null}));
   if(conadOnly){
     prices=(previous?.offers || []).filter(p=>p.source!=='Conad online' && p.validTo>=today);
     sources.push(...(previous?.sources || []).filter(s=>s.name!=='Conad online'));
@@ -95,7 +110,7 @@ export async function collect({flyerFile='offers-data.json',output='prices-data.
   } catch(e){sources.push({name:'Open Prices (ODbL)',status:'unavailable',message:e.message});}
   try {
     const ordinary=await collectCarrefour(url=>get(url,false,8000),today);
-    prices.push(...ordinary.prices);sources.push({name:'Carrefour online',status:ordinary.prices.length?(ordinary.failures || !ordinary.complete?'partial':'ok'):'unavailable',count:ordinary.prices.length,pages:ordinary.pages,failures:ordinary.failures});
+    prices.push(...ordinary.prices);sources.push({name:'Carrefour online',status:ordinary.prices.length?(ordinary.failures || !ordinary.complete?'partial':'ok'):'unavailable',count:ordinary.prices.length,pages:ordinary.pages,failures:ordinary.failures,stopReason:ordinary.stopReason});
   }catch(e){sources.push({name:'Carrefour online',status:'unavailable',message:e.message});}
   }
   try {
@@ -109,10 +124,7 @@ export async function collect({flyerFile='offers-data.json',output='prices-data.
   // Mantieni solo osservazioni ancora utilizzabili delle fonti temporaneamente assenti.
   const failed=new Set(sources.filter(s=>s.status==='unavailable' || s.status==='partial').map(s=>s.name));
   prices.push(...(previous?.offers || []).filter(p=>failed.has(p.source) && p.validTo>=today));
-  const unique=new Map();
-  for(const p of prices){const key=[p.chain,p.storeId || '',normalize(p.name),JSON.stringify(p.qty)].join('|');
-    const old=unique.get(key);if(!old || p.observedAt>old.observedAt || p.observedAt===old.observedAt && p.price<old.price) unique.set(key,p);}
-  prices=[...unique.values()];
+  prices=dedupPrices(prices);
   if(!prices.length) throw new Error('Nessun prezzo utilizzabile: listino precedente preservato');
   const payload={schema:2,updatedAt:new Date().toISOString(),area:{id:'colleferro',name:'Colleferro e dintorni',lat:41.73,lon:13,radiusKm:75},
     source:{name:'DoveConviene · Eurospin · Open Prices · Carrefour online · Conad online'},catalog,sources,chains:flyer.chains || [],offers:prices};

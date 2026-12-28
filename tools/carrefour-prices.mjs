@@ -53,19 +53,22 @@ export function carrefourPrices(html,observedAt){
  }
  return out;
 }
-export async function collectCarrefour(get,today){
+export async function collectCarrefour(get,today,{wait=ms=>new Promise(r=>setTimeout(r,ms))}={}){
  const started=Date.now();
- const queue=['/p/carrefour-classic-zucchero-semolato-bianco-1-kg/8012666009879.html','/p/anguria-sfusa-cat.-i-calibro-7%2F17/2030020000000.html','/p/carrefour-classic-te-verde-filtri-25-x-175-g/3560070231515.html',...roots.map(s=>'/spesa-online/'+s+'/')],seen=new Set(),prices=new Map();let failures=0;
+ const queue=['/p/carrefour-classic-zucchero-semolato-bianco-1-kg/8012666009879.html','/p/anguria-sfusa-cat.-i-calibro-7%2F17/2030020000000.html','/p/carrefour-classic-te-verde-filtri-25-x-175-g/3560070231515.html',...roots.map(s=>'/spesa-online/'+s+'/')],seen=new Set(),prices=new Map();let failures=0,streak=0,stopReason=null;
  // Tutte le sottocategorie e le pagine pubbliche, con budget esplicito.
  while(queue.length && seen.size<450 && Date.now()-started<480000){
   const path=queue.shift();if(seen.has(path))continue;seen.add(path);
   try{
-   const html=await get('https://www.carrefour.it'+path);
+   const html=await get('https://www.carrefour.it'+path);streak=0;
    for(const p of carrefourPrices(html,today))prices.set(p.id,p);
    for(const link of [...categoryLinks(html),...nextPageLinks(html)])if(!seen.has(link) && !queue.includes(link))queue.push(link);
-  }catch{failures++;}
+   }catch(e){failures++;const status=e?.status;
+    if([401,403,429].includes(status)){stopReason='http-'+status;break;}
+    if(!status || status>=500){if(++streak>=3){stopReason='three-transient-errors';break;}}else streak=0;
+   }
   if(seen.size%10===0)console.log(`Carrefour: ${seen.size} pagine, ${prices.size} prezzi, ${failures} errori`);
-  await new Promise(r=>setTimeout(r,400));
+  await wait(400);
  }
- return {prices:[...prices.values()],pages:seen.size,failures,complete:!queue.length};
+ return {prices:[...prices.values()],pages:seen.size,failures,stopReason,complete:!stopReason && !queue.length};
 }

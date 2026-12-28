@@ -140,7 +140,7 @@ export function flyersFromHtml(html) {
   for (const node of nodes) {
     if (!['SaleEvent','OfferCatalog','Offer'].some(type=>isType(node,type))) continue;
     const url = absoluteUrl(node.url || node['@id']);
-    if (!url.includes('flyerId=')) continue;
+    if (!url.includes('flyerId=') || !/^https:\/\/www\.doveconviene\.it\//.test(url)) continue;
     flyers.push({id:url.match(/[?&]flyerId=(\d+)/)?.[1] || shortHash(url), title:node.name || 'Volantino',validFrom:toIsoDate(node.startDate || node.validFrom),validTo:toIsoDate(node.endDate || node.validThrough),url});
   }
   const today = new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Rome'}).format(new Date());
@@ -156,12 +156,15 @@ async function discoverFlyers(chain) {
 
 function extractOfferObject(productNode) {
   const raw = productNode.offers;
-  if (Array.isArray(raw)) return raw.find(Boolean) || null;
+  if (Array.isArray(raw)) return raw.length===1 ? raw[0] : null;
   return raw && typeof raw === 'object' ? raw : null;
 }
 
-function extractPrice(offer) {
-  if (!offer) return null;
+export function extractPrice(offer) {
+  if (!offer || offer.priceCurrency && offer.priceCurrency!=='EUR') return null;
+  // A low/high range is not a known selling price. Do not select one end arbitrarily.
+  const low=numberFrom(offer.lowPrice),high=numberFrom(offer.highPrice);
+  if(low!=null&&high!=null&&low!==high&&offer.price==null)return null;
   return numberFrom(
     offer.price ??
     offer.lowPrice ??
@@ -277,18 +280,35 @@ function writeAtomically(payload) {
   fs.renameSync(temp, OUTPUT_PATH);
 }
 
+// Keep only still-valid, previously observed rows for the affected area/chain/flyer.
+export function recoverFlyer(previous,area,chain,today,flyerId=null) {
+  if(previous?.area?.id!==area || !previous.updatedAt) return {rows:[],flyers:[]};
+  const rows=(previous.offers || []).filter(p=>p.chain===chain && (!flyerId || p.flyerId===flyerId) &&
+    p.validTo>=today && (!p.validFrom || p.validFrom<=today)).map(p=>({...p,observedAt:p.observedAt ||
+      new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Rome'}).format(new Date(previous.updatedAt))}));
+  const ids=new Set(rows.map(p=>p.flyerId));
+  return {rows,flyers:(previous.chains || []).find(c=>c.slug===chain)?.flyers?.filter(f=>ids.has(f.id)) || []};
+}
+
 async function main() {
   const startedAt = Date.now();
   const allOffers = [];
   const chainsMeta = [];
   const previous = readPrevious();
+  const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Rome'}).format(new Date());
+  const recovered=[];
+  const recover=(chain,meta,id=null)=>{
+    const saved=recoverFlyer(previous,AREA_SLUG,chain.slug,today,id);
+    allOffers.push(...saved.rows);meta.push(...saved.flyers);
+    recovered.push({chain:chain.slug,flyerId:id,count:saved.rows.length});
+  };
 
   console.log(`Aggiornamento offerte per ${AREA_NAME} (${AREA_SLUG})`);
 
   for (const chain of CHAINS) {
+    const meta=[];
     try {
       const flyers = await discoverFlyers(chain);
-      const meta = [];
       for (const flyer of flyers) {
         try {
           const offers = await scrapeFlyer(chain, flyer);
@@ -304,20 +324,23 @@ async function main() {
             });
           }
         } catch (error) {
+          recover(chain,meta,flyer.id);
           console.warn(`  Volantino ignorato (${flyer.url}): ${error.message}`);
         }
         await sleep(250);
       }
-      if (meta.length) chainsMeta.push({ slug: chain.slug, name: chain.name, flyers: meta });
+
     } catch (error) {
+      recover(chain,meta);
       console.warn(`[${chain.name}] non aggiornato: ${error.message}`);
     }
+    if(meta.length) chainsMeta.push({slug:chain.slug,name:chain.name,flyers:meta});
   }
 
   const deduped = [];
   const seen = new Set();
   for (const offer of allOffers) {
-    const key = `${offer.chain}|${normalize(offer.name)}|${offer.price}|${offer.validTo}`;
+    const key = JSON.stringify([offer.chain,offer.flyerId,normalize(offer.brand),normalize(offer.name),offer.price,offer.validFrom,offer.validTo]);
     if (seen.has(key)) continue;
     seen.add(key);
     deduped.push(offer);
@@ -336,6 +359,7 @@ async function main() {
       url: `https://www.doveconviene.it/${AREA_SLUG}`
     },
     contentHash,
+    recovered,
     chains: chainsMeta,
     offers: deduped
   };
