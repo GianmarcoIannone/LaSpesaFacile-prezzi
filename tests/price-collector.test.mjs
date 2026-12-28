@@ -54,3 +54,67 @@ assert.equal(extractPrice({lowPrice:1,highPrice:3,priceCurrency:'EUR'}),null);
 assert.equal(extractPrice({price:1,priceCurrency:'USD'}),null);
 assert.equal(extractPrice({price:1,priceCurrency:'EUR'}),1);
 console.log('Regressioni: quantità, multipack, prezzi intervallo, valuta e filiale esatta.');
+import {createPageCache} from '../tools/page-cache.mjs';
+import {collect} from '../tools/collect-prices.mjs';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+{
+ const day='2026-12-28',host='spesaonline.conad.it',url='https://'+host+'/c/example--1234?page=2';
+ const p={id:'conad-online-1',price:1,observedAt:day,validTo:'2027-01-03'};
+ const etag='"v1"',date='Mon, 28 Dec 2026 05:00:00 GMT',now=()=>day+'T05:30:00Z';
+ const response=(status,html='',h={})=>({status,ok:status===200,url,headers:{get:k=>h[k]||null},text:async()=>html});
+ let parses=0,headers;
+ const parse=html=>{parses++;return {catalog:[p],pages:2,total:2,categories:['/c/example--1234']};};
+ const c=createPageCache({host,today:day,now,fetcher:async(u,o)=>{headers=o.headers;return response(200,'public-card',{etag,'last-modified':date});}});
+ const one=await c.page(url,parse,'catalog');assert.equal(parses,1);assert.equal(c.stats.bytes,11);
+ assert.equal(headers['If-None-Match'],undefined);assert.ok(!JSON.stringify(c.snapshot()).includes('public-card'));
+ const tomorrow='2026-12-29';
+ const again=createPageCache({host,today:tomorrow,previous:one.catalog,manifest:c.snapshot(),now,fetcher:async(u,o)=>{headers=o.headers;return response(304);}});
+ const two=await again.page(url,parse,'catalog');assert.equal(parses,1);assert.equal(again.stats.notModified,1);
+ assert.equal(headers['If-None-Match'],etag);assert.equal(headers['If-Modified-Since'],date);
+ assert.equal(two.catalog[0].observedAt,day);assert.equal(two.catalog[0].validTo,p.validTo);assert.equal(two.pages,2);
+ const changed=createPageCache({host,today:tomorrow,previous:one.catalog,manifest:c.snapshot(),fetcher:async()=>response(200,'new-public-card',{etag:'"v2"'})});
+ await changed.page(url,()=>({catalog:[{...p,price:2,observedAt:tomorrow}],pages:2}),'catalog');
+ assert.equal(changed.snapshot().entries['/c/example--1234?page=2'].etag,'"v2"');
+ const same=createPageCache({host,today:day,previous:one.catalog,manifest:c.snapshot(),fetcher:async()=>response(200,'public-card')});
+ await same.page(url,parse,'catalog');assert.equal(parses,1);assert.equal(same.stats.hashReuse,1);
+ const noPrevious=createPageCache({host,today:tomorrow,manifest:c.snapshot(),fetcher:async(u,o)=>{assert.equal(o.headers['If-None-Match'],undefined);return response(304);}});
+ await assert.rejects(noPrevious.page(url,parse,'catalog'),/304 senza cache/);
+ const expired=createPageCache({host,today:p.validTo,previous:one.catalog,manifest:c.snapshot(),fetcher:async(u,o)=>{assert.equal(o.headers['If-None-Match'],undefined);return response(200,'fresh');}});
+ await expired.page(url,parse,'catalog');
+ const denied=createPageCache({host,today:tomorrow,previous:one.catalog,manifest:c.snapshot(),fetcher:async()=>response(429,'',{'retry-after':'90'})});
+ await assert.rejects(denied.page(url,parse,'catalog'),e=>e.status===429&&e.retryAfter===90000);
+ assert.equal(denied.snapshot().entries['/c/example--1234?page=2'].lastChecked,now());assert.equal(denied.stats.errors,1);
+ await assert.rejects(c.page('https://'+host+'/c/example--1234?token=secret',parse,'catalog'),/fuori ambito/);
+}
+{
+ // Full collection using local files + mocked public HTTP. Current null beats historical positive price.
+ const dir=await fs.mkdtemp(path.join(os.tmpdir(),'spesa-regression-'));
+ const previousSource=process.env.PRICE_SOURCE;process.env.PRICE_SOURCE='conad';
+ try{
+  const day=new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Rome'}).format(new Date());
+  const future=new Date(Date.parse(day)+7*86400000).toISOString().slice(0,10);
+  const old=id=>({id:'conad-online-'+id,name:'Caffè',brand:'CONAD',chain:'conad-online',chainName:'Conad online',referenceChain:'conad',price:3,priceType:'indicative',referenceOnly:true,catalogOnly:false,scope:'national',qty:null,observedAt:day,validFrom:day,validTo:future,source:'Conad online',url:'https://spesaonline.conad.it/p/caffe--'+id});
+  const payload={schema:2,updatedAt:new Date().toISOString(),offers:[old('1'),old('2')],catalog:[old('1'),old('2')],sources:[]};
+  const output=path.join(dir,'prices.json'),flyerFile=path.join(dir,'offers.json');
+  await fs.writeFile(output,JSON.stringify(payload));await fs.writeFile(flyerFile,JSON.stringify({updatedAt:payload.updatedAt,offers:[]}));
+  const card='<div data-product="'+JSON.stringify({code:'1',nome:'Caffè',basePrice:0,defaultImgSrc:'https://spesaonline.conad.it/assets/products/caffe--1/x.jpg'}).replaceAll('"','&#34;')+'"></div><a data-page="2">2</a>';
+  const fetcher=async url=>({url,status:url.includes('page=2')?403:200,ok:!url.includes('page=2'),headers:{get:()=>null},text:async()=>card});
+  const next=await collect({output,flyerFile,fetcher,wait:async()=>{}});
+  assert.equal(next.catalog.find(p=>p.id==='conad-online-1').price,null);
+  assert.equal(next.offers.some(p=>p.id==='conad-online-1'),false);
+  assert.equal(next.offers.find(p=>p.id==='conad-online-2').price,3);
+  assert.equal(next.sources[0].status,'partial');assert.equal(next.sources[0].requests.requests,2);
+ }finally{if(previousSource===undefined)delete process.env.PRICE_SOURCE;else process.env.PRICE_SOURCE=previousSource;}
+}
+console.log('Validator 304, hash, scadenze, errore, manifest pubblico e soppressione prezzo storico Conad verificati.');
+import {reviewManifest,validateReview} from '../tools/prepare-review.mjs';
+{
+ const today='2026-12-28',p={id:'a',chain:'coop',flyerId:'10',name:'Latte - 2 litri',price:2,scope:'area',priceType:'offer',source:'doveconviene',validTo:'2026-12-30',url:'https://www.doveconviene.it/flyer?flyerId=10'};
+ const feed={offers:[p],sources:[{name:'DoveConviene',status:'partial',count:1}]};
+ const plan=reviewManifest(feed,{today});assert.equal(plan.documents[0].missingQuantity,1);assert.equal(plan.documents[0].flyerId,'10');
+ const item=reviewQueue(feed,{today}).queue[0];assert.ok(validateReview(item,{fingerprint:item.fingerprint,field:'formato',value:'2 litri',evidence:'Latte - 2 litri'}));
+ assert.ok(!validateReview(item,{fingerprint:item.fingerprint,field:'formato',value:'3 litri',evidence:'Latte - 3 litri'}));
+ assert.ok(!validateReview(item,{fingerprint:item.fingerprint,field:'price',value:'2',evidence:'2 litri'}));
+}

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {pathToFileURL} from 'node:url';
+import {createPageCache} from './page-cache.mjs';
 
 const AREA_SLUG = (process.env.OFFERS_CITY || 'roma').trim().toLowerCase();
 const AREA_NAME = process.env.OFFERS_CITY_NAME || AREA_SLUG.charAt(0).toUpperCase() + AREA_SLUG.slice(1);
@@ -93,10 +94,11 @@ function extractJsonLd(html) {
   return nodes;
 }
 
-async function fetchText(url, retries = 2) {
+async function fetchText(url, retries = 2, stats) {
   let lastError;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     try {
+      if(stats)stats.requests++;
       const response = await fetch(url, {
         headers: {
           'User-Agent': USER_AGENT,
@@ -106,10 +108,12 @@ async function fetchText(url, retries = 2) {
         redirect: 'follow',
         signal: AbortSignal.timeout(20000)
       });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      return await response.text();
+      if(response.url && new URL(response.url).host!=='www.doveconviene.it')throw Error('Redirect fuori ambito');
+      if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`),{status:response.status});
+      const html=await response.text();if(stats)stats.bytes+=Buffer.byteLength(html);return html;
     } catch (error) {
-      lastError = error;
+      lastError = error;if(stats)stats.errors++;
+      if([401,403,429].includes(error.status))throw error;
       if (attempt < retries) await sleep(1000 * (attempt + 1));
     }
   }
@@ -147,10 +151,10 @@ export function flyersFromHtml(html) {
   return [...new Map(flyers.filter(f=>(!f.validFrom || f.validFrom<=today) && (!f.validTo || f.validTo>=today)).map(f=>[f.id,f])).values()];
 }
 
-async function discoverFlyers(chain) {
+async function discoverFlyers(chain,stats) {
   const url = `https://www.doveconviene.it/${encodeURIComponent(AREA_SLUG)}/volantino/${encodeURIComponent(chain.dc)}`;
   console.log(`[${chain.name}] ricerca volantini: ${url}`);
-  const html = await fetchText(url);
+  const html = await fetchText(url,2,stats);
   return flyersFromHtml(html);
 }
 
@@ -209,9 +213,7 @@ function splitBrand(name) {
   return { brand: dash[1].trim(), name: dash[2].trim() };
 }
 
-async function scrapeFlyer(chain, flyer) {
-  console.log(`  ${flyer.title}`);
-  const html = await fetchText(flyer.url);
+function parseFlyer(html,chain,flyer,today) {
   const nodes = extractJsonLd(html);
   const products = [];
 
@@ -239,6 +241,7 @@ async function scrapeFlyer(chain, flyer) {
       flyerTitle: flyer.title,
       validFrom,
       validTo,
+      observedAt:today,
       name: split.name,
       brand: split.brand,
       rawName,
@@ -297,6 +300,9 @@ async function main() {
   const previous = readPrevious();
   const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Rome'}).format(new Date());
   const recovered=[];
+  const flyCache=createPageCache({host:'www.doveconviene.it',today,previous:previous?.area?.id===AREA_SLUG?previous.offers:[],manifest:previous?.area?.id===AREA_SLUG?previous.pageCache:undefined,limit:100,maxBytes:128*1024,timeout:20000});
+  const discoveryStats={requests:0,bytes:0,errors:0};let hostBlocked=false;
+  const blocked=e=>[401,403,429].includes(e.status);
   const recover=(chain,meta,id=null)=>{
     const saved=recoverFlyer(previous,AREA_SLUG,chain.slug,today,id);
     allOffers.push(...saved.rows);meta.push(...saved.flyers);
@@ -308,10 +314,12 @@ async function main() {
   for (const chain of CHAINS) {
     const meta=[];
     try {
-      const flyers = await discoverFlyers(chain);
+      if(hostBlocked){recover(chain,meta);if(meta.length)chainsMeta.push({slug:chain.slug,name:chain.name,flyers:meta});continue;}
+      const flyers = await discoverFlyers(chain,discoveryStats);
       for (const flyer of flyers) {
         try {
-          const offers = await scrapeFlyer(chain, flyer);
+          if(hostBlocked){recover(chain,meta,flyer.id);continue;}
+          const {offers}=await flyCache.page(flyer.url,html=>({offers:parseFlyer(html,chain,flyer,today)}),'offers');
           if (offers.length) {
             allOffers.push(...offers);
             meta.push({
@@ -322,8 +330,9 @@ async function main() {
               url: flyer.url,
               products: offers.length
             });
-          }
+          }else recover(chain,meta,flyer.id);
         } catch (error) {
+          if(blocked(error))hostBlocked=true;
           recover(chain,meta,flyer.id);
           console.warn(`  Volantino ignorato (${flyer.url}): ${error.message}`);
         }
@@ -331,6 +340,7 @@ async function main() {
       }
 
     } catch (error) {
+      if(blocked(error))hostBlocked=true;
       recover(chain,meta);
       console.warn(`[${chain.name}] non aggiornato: ${error.message}`);
     }
@@ -360,6 +370,8 @@ async function main() {
     },
     contentHash,
     recovered,
+    pageCache:flyCache.snapshot(),
+    requests:{...flyCache.stats,requests:flyCache.stats.requests+discoveryStats.requests,bytes:flyCache.stats.bytes+discoveryStats.bytes,errors:flyCache.stats.errors+discoveryStats.errors},
     chains: chainsMeta,
     offers: deduped
   };

@@ -4,6 +4,7 @@ import {pathToFileURL} from 'node:url';
 import PricesFeed from '../prices-feed.js';
 import {collectCarrefour} from './carrefour-prices.mjs';
 import {collectConad} from './conad-prices.mjs';
+import {createPageCache} from './page-cache.mjs';
 
 const day = date => new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Rome'}).format(new Date(date));
 const plusDays = (date,n) => day(Date.parse(date)+n*86400000);
@@ -75,16 +76,21 @@ export function dedupPrices(prices){
     const old=unique.get(key);if(!old || p.observedAt>old.observedAt || p.observedAt===old.observedAt && p.price<old.price) unique.set(key,p);}
   return [...unique.values()];
 }
-async function get(url,json=false,timeout=20000){
-  const response=await fetch(url,{headers:{'User-Agent':'LaSpesaFacile/2.13 public-price-collector','Accept':json?'application/json':'text/html'},signal:AbortSignal.timeout(timeout)});
+async function get(url,json=false,timeout=20000,fetcher=fetch){
+  const response=await fetcher(url,{headers:{'User-Agent':'LaSpesaFacile/2.13 public-price-collector','Accept':json?'application/json':'text/html'},signal:AbortSignal.timeout(timeout)});
   if(!response.ok){const error=new Error(`HTTP ${response.status}`);error.status=response.status;const retry=response.headers.get('retry-after');error.retryAfter=retry && /^\d+$/.test(retry)?Number(retry)*1000:retry?Math.max(0,Date.parse(retry)-Date.now()):60000;throw error;}
   return json?response.json():response.text();
 }
-export async function collect({flyerFile='offers-data.json',output='prices-data.json'}={}) {
+export async function collect({flyerFile='offers-data.json',output='prices-data.json',fetcher=fetch,wait=ms=>new Promise(r=>setTimeout(r,ms))}={}) {
   const today=day(new Date()),sources=[];
   let catalog=[];
   const conadOnly=process.env.PRICE_SOURCE==='conad';
   const previous=fs.existsSync(output)?JSON.parse(fs.readFileSync(output,'utf8')):null;
+  const startedAt=new Date().toISOString();
+  const request=(url,json=false,timeout=20000)=>get(url,json,timeout,fetcher);
+  const previousSource=name=>previous?.sources?.find(s=>s.name===name);
+  const sourceCache=(name,host,rows,timeout)=>createPageCache({host,today,previous:rows,manifest:previousSource(name)?.pageCache,timeout,fetcher});
+  const metadata=cache=>({lastChecked:startedAt,requests:cache.stats,pageCache:cache.snapshot()});
   const flyer=JSON.parse(fs.readFileSync(flyerFile,'utf8'));
   let prices=(flyer.offers || []).filter(p=>p.validTo>=today && (!p.validFrom || p.validFrom<=today))
     .map(p=>({...p,priceType:'offer',observedAt:p.observedAt || day(flyer.updatedAt),scope:'area',originalPrice:null,discountPct:null,qty:p.qty || quantity(p.rawName || p.name),priceBasis:p.priceBasis || 'unknown',quantityEvidence:p.qty?'structured':quantity(p.rawName || p.name)?'title':null}));
@@ -92,44 +98,56 @@ export async function collect({flyerFile='offers-data.json',output='prices-data.
     prices=(previous?.offers || []).filter(p=>p.source!=='Conad online' && p.validTo>=today);
     sources.push(...(previous?.sources || []).filter(s=>s.name!=='Conad online'));
   } else {
-  sources.push({name:'DoveConviene',status:prices.length?'ok':'empty',count:prices.length,date:flyer.updatedAt});
+  sources.push({name:'DoveConviene',status:flyer.recovered?.length||day(flyer.updatedAt)!==today?(prices.length?'partial':'unavailable'):(prices.length?'ok':'empty'),count:prices.length,date:flyer.updatedAt,lastChecked:flyer.updatedAt,requests:flyer.requests,activeRows:prices.length,olderObservations:prices.filter(p=>p.observedAt<today).length});
+  const euroCache=sourceCache('Eurospin','www.eurospin.com',(previous?.offers||[]).filter(p=>p.source==='Eurospin'),20000);
   try {
-    const ordinary=eurospinPrices(await get('https://www.eurospin.com/it-it/prodotti/'),today);
-    prices.push(...ordinary);sources.push({name:'Eurospin',status:ordinary.length?'ok':'empty',count:ordinary.length});
-  } catch(e) {sources.push({name:'Eurospin',status:'unavailable',message:e.message});}
+    const {prices:ordinary}=await euroCache.page('https://www.eurospin.com/it-it/prodotti/',html=>({prices:eurospinPrices(html,today)}),'prices');
+    prices.push(...ordinary);sources.push({name:'Eurospin',status:ordinary.length?'ok':'partial',count:ordinary.length,...metadata(euroCache)});
+  } catch(e) {sources.push({name:'Eurospin',status:'unavailable',message:e.message,...metadata(euroCache)});}
+  let openCount=0,openRequests=0,openComplete=false;
   try {
-    let count=0;
     for(let page=1;page<=5;page++){
-      const data=await get(`https://prices.openfoodfacts.org/api/v1/prices?currency=EUR&lat=41.73&lon=13.0&radius_km=75&date__gte=${plusDays(today,-30)}&size=100&page=${page}&order_by=-date`,true);
+      openRequests++;
+      const data=await request(`https://prices.openfoodfacts.org/api/v1/prices?currency=EUR&lat=41.73&lon=13.0&radius_km=75&date__gte=${plusDays(today,-30)}&size=100&page=${page}&order_by=-date`,true);
       const observed=(data.items || []).map(p=>openPrice(p,today)).filter(Boolean);
-      prices.push(...observed);count+=observed.length;
-      if(page>=data.pages) break;
-      await new Promise(r=>setTimeout(r,350));
+      prices.push(...observed);openCount+=observed.length;
+      if(page>=data.pages){openComplete=true;break;}
+      await wait(350);
     }
-    sources.push({name:'Open Prices (ODbL)',status:count?'ok':'empty',count});
-  } catch(e){sources.push({name:'Open Prices (ODbL)',status:'unavailable',message:e.message});}
+    sources.push({name:'Open Prices (ODbL)',status:openComplete?(openCount?'ok':'empty'):'partial',count:openCount,lastChecked:startedAt,requests:{requests:openRequests,errors:0}});
+  } catch(e){sources.push({name:'Open Prices (ODbL)',status:openCount?'partial':'unavailable',count:openCount,message:e.message,lastChecked:startedAt,requests:{requests:openRequests,errors:1}});}
+  const crfCache=sourceCache('Carrefour online','www.carrefour.it',(previous?.offers||[]).filter(p=>p.source==='Carrefour online'),8000);
   try {
-    const ordinary=await collectCarrefour(url=>get(url,false,8000),today);
-    prices.push(...ordinary.prices);sources.push({name:'Carrefour online',status:ordinary.prices.length?(ordinary.failures || !ordinary.complete?'partial':'ok'):'unavailable',count:ordinary.prices.length,pages:ordinary.pages,failures:ordinary.failures,stopReason:ordinary.stopReason});
-  }catch(e){sources.push({name:'Carrefour online',status:'unavailable',message:e.message});}
+    const ordinary=await collectCarrefour(url=>request(url,false,8000),today,{loadPage:crfCache.page,wait});
+    prices.push(...ordinary.prices);sources.push({name:'Carrefour online',status:ordinary.prices.length?(ordinary.failures || !ordinary.complete?'partial':'ok'):'unavailable',count:ordinary.prices.length,pages:ordinary.pages,failures:ordinary.failures,stopReason:ordinary.stopReason,...metadata(crfCache)});
+  }catch(e){sources.push({name:'Carrefour online',status:'unavailable',message:e.message,...metadata(crfCache)});}
   }
+  const conadCache=sourceCache('Conad online','spesaonline.conad.it',previous?.catalog||[],15000);
+  const observedConad=new Set();
   try {
-    const result=await collectConad(url=>get(url,false,15000),today,{resume:previous?.sources?.find(s=>s.name==='Conad online')?.pending,previousCatalog:previous?.catalog});
-    catalog=result.catalog;prices.push(...result.prices);
-    sources.push({name:'Conad online',status:result.complete?'ok':'partial',count:result.prices.length,catalog:catalog.length,pages:result.pages,expectedPages:result.expectedPages,expectedProducts:result.expectedProducts,failures:result.failures,errors:result.errors,pending:result.pending});
-  }catch(e){sources.push({name:'Conad online',status:'unavailable',message:e.message,pending:previous?.sources?.find(s=>s.name==='Conad online')?.pending || []});}
+    const result=await collectConad(url=>request(url,false,15000),today,{resume:previous?.sources?.find(s=>s.name==='Conad online')?.pending,previousCatalog:previous?.catalog,loadPage:conadCache.page,wait});
+    catalog=result.catalog;catalog.forEach(p=>observedConad.add(p.id));prices.push(...result.prices);
+    sources.push({name:'Conad online',status:result.complete?'ok':'partial',count:result.prices.length,catalog:catalog.length,pages:result.pages,expectedPages:result.expectedPages,expectedProducts:result.expectedProducts,failures:result.failures,errors:result.errors,pending:result.pending,...metadata(conadCache)});
+  }catch(e){sources.push({name:'Conad online',status:'unavailable',message:e.message,pending:previous?.sources?.find(s=>s.name==='Conad online')?.pending || [],...metadata(conadCache)});}
   if(sources.some(s=>s.name==='Conad online' && s.status!=='ok')){
     const current=new Set(catalog.map(p=>p.id));catalog.push(...(previous?.catalog || []).filter(p=>p.validTo>=today && !current.has(p.id)));
   }
   // Mantieni solo osservazioni ancora utilizzabili delle fonti temporaneamente assenti.
   const failed=new Set(sources.filter(s=>s.status==='unavailable' || s.status==='partial').map(s=>s.name));
-  prices.push(...(previous?.offers || []).filter(p=>failed.has(p.source) && p.validTo>=today));
+  const seenCurrent=new Set(prices.map(p=>p.source+'|'+p.id));
+  prices.push(...(previous?.offers || []).filter(p=>failed.has(p.source) && p.validTo>=today && !seenCurrent.has(p.source+'|'+p.id) && !(p.source==='Conad online' && observedConad.has(p.id))));
   prices=dedupPrices(prices);
+  for(const s of sources){
+    if(s.name==='DoveConviene')continue;
+    const rows=prices.filter(p=>p.source===s.name);
+    if(s.lastChecked===startedAt)s.activeRows=rows.length;
+    if(s.lastChecked===startedAt)s.olderObservations=rows.filter(p=>p.observedAt<today).length;
+  }
   if(!prices.length) throw new Error('Nessun prezzo utilizzabile: listino precedente preservato');
   const payload={schema:2,updatedAt:new Date().toISOString(),area:{id:'colleferro',name:'Colleferro e dintorni',lat:41.73,lon:13,radiusKm:75},
     source:{name:'DoveConviene · Eurospin · Open Prices · Carrefour online · Conad online'},catalog,sources,chains:flyer.chains || [],offers:prices};
   PricesFeed.validate(payload);
   fs.writeFileSync(output+'.tmp',JSON.stringify(payload,null,2)+'\n');fs.renameSync(output+'.tmp',output);
-  console.log(JSON.stringify({prices:prices.length,sources}));return payload;
+  console.log(JSON.stringify({prices:prices.length,sources:sources.map(({pageCache,...summary})=>summary)}));return payload;
 }
 if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) collect().catch(e=>{console.error(e.message);process.exitCode=1;});

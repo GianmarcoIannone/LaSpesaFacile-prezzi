@@ -18,15 +18,16 @@ export function conadPage(html,today){
  const total=Number(html.match(/class="results"[^>]*>\s*([\d.]+)\s+risultati/)?.[1]?.replaceAll('.','')) || null;
  return {catalog,pages,total};
 }
-export async function collectConad(get,today,{maxPages=500,maxMs=1500000,pause=2500,resume=null,previousCatalog=null,wait=ms=>new Promise(r=>setTimeout(r,ms))}={}){
+export async function collectConad(get,today,{maxPages=500,maxMs=1500000,pause=2500,resume=null,previousCatalog=null,loadPage=null,wait=ms=>new Promise(r=>setTimeout(r,ms))}={}){
  const start=Date.now(),seen=new Map();let failures=0,pages=0,expectedPages=1;
  const errors=[];
- const firstHtml=await get('https://spesaonline.conad.it/tutti-i-prodotti');
- const first=conadPage(firstHtml,today);
+ const parse=html=>({...conadPage(html,today),categories:[...new Set([...html.matchAll(/href="(\/c\/[^"?]+--\d{4})"/g)].map(m=>decode(m[1])))]});
+ const load=async url=>loadPage?loadPage(url,parse,'catalog'):parse(await get(url));
+ const first=await load('https://spesaonline.conad.it/tutti-i-prodotti');
  if(!first.catalog.length)throw new Error('Catalogo Conad pubblico non disponibile');
  first.catalog.forEach(p=>seen.set(p.id,p));pages++;
  // Navigazione per reparti: l'elenco generale non restituisce tutte le pagine dichiarate.
- const categories=[...new Set([...firstHtml.matchAll(/href="(\/c\/[^"?]+--\d{4})"/g)].map(m=>decode(m[1])))];
+ const categories=first.categories;
  const resumable=Array.isArray(resume) && resume.length && resume.every(t=>/^\/c\/[^?]+--\d{4}$/.test(t.path) && Number.isInteger(t.page) && t.page>0 && t.page<=50);
  if(resumable) for(const p of previousCatalog || [])if(p.validTo>=today && !seen.has(p.id))seen.set(p.id,p);
  const queue=resumable?[...resume]:categories.length?categories.map(path=>({path,page:1})) : Array.from({length:first.pages-1},(_,i)=>({path:'/tutti-i-prodotti',page:i+2}));
@@ -36,7 +37,7 @@ export async function collectConad(get,today,{maxPages=500,maxMs=1500000,pause=2
   const task=queue.shift();
   await wait(pause);
   try{
-   const result=conadPage(await get('https://spesaonline.conad.it'+task.path+(task.page>1?'?page='+task.page:'')),today);
+   const result=await load('https://spesaonline.conad.it'+task.path+(task.page>1?'?page='+task.page:''));
    if(!result.catalog.length){pending.push(task);failures++;if(errors.length<10)errors.push({path:task.path,page:task.page,message:'Pagina senza prodotti'});}
    result.catalog.forEach(p=>seen.set(p.id,p));
    if(categories.length && task.page===1){for(let page=2;page<=result.pages;page++)queue.push({path:task.path,page});expectedPages+=result.pages-1;}
